@@ -54,11 +54,8 @@ public class ManifestParser
             throw new FormatException("Manifest 'pcap_file' is required.");
         }
 
-        int timeoutThresholdMs = dto.TimeoutThresholdMs ?? 2000;
-        if (timeoutThresholdMs <= 0)
-        {
-            throw new FormatException("Manifest 'timeout_threshold_ms' must be greater than zero.");
-        }
+        int timeoutThresholdMs = ParsePositiveInt(dto.TimeoutThresholdMs, defaultValue: 2000, "timeout_threshold_ms");
+        int sboWindowMs = ParsePositiveInt(dto.SboWindowMs, defaultValue: 10000, "sbo_window_ms");
 
         var resolvedSessionId = sessionId ?? Guid.NewGuid();
         var session = new TestSession(
@@ -67,7 +64,9 @@ public class ManifestParser
             PcapFileName: dto.PcapFile.Trim(),
             S3ObjectKey: null,
             TimeoutThresholdMs: timeoutThresholdMs,
-            StoreUnmappedRegisters: dto.StoreUnmappedRegisters ?? false);
+            StoreUnmappedRegisters: dto.StoreUnmappedRegisters ?? false,
+            StoreTraceSpans: dto.StoreTraceSpans ?? true,
+            SboWindowMs: sboWindowMs);
 
         var pairs = new List<ParsedDevicePairConfig>();
         if (dto.DevicePairs is not null)
@@ -99,7 +98,9 @@ public class ManifestParser
                     ClientIp: clientIp,
                     ServerIp: serverIp,
                     ClientProtocolAddressId: pairDto.ClientProtocolAddressId,
-                    ServerProtocolAddressId: pairDto.ServerProtocolAddressId);
+                    ServerProtocolAddressId: pairDto.ServerProtocolAddressId,
+                    ClientName: NormalizeOptionalName(pairDto.ClientName),
+                    ServerName: NormalizeOptionalName(pairDto.ServerName));
 
                 pairs.Add(new ParsedDevicePairConfig(devicePair, pairDto.TagMappingCsv));
             }
@@ -107,6 +108,20 @@ public class ManifestParser
 
         return new ParsedSessionManifest(session, pairs);
     }
+
+    private static int ParsePositiveInt(int? value, int defaultValue, string fieldName)
+    {
+        int resolved = value ?? defaultValue;
+        if (resolved <= 0)
+        {
+            throw new FormatException($"Manifest '{fieldName}' must be greater than zero.");
+        }
+
+        return resolved;
+    }
+
+    private static string? NormalizeOptionalName(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
     public async Task<ParsedSessionManifest> ParseFileAsync(string manifestFilePath, CancellationToken ct = default)
     {
@@ -125,8 +140,14 @@ public class ManifestParser
         [JsonPropertyName("timeout_threshold_ms")]
         public int? TimeoutThresholdMs { get; set; }
 
+        [JsonPropertyName("sbo_window_ms")]
+        public int? SboWindowMs { get; set; }
+
         [JsonPropertyName("store_unmapped_registers")]
         public bool? StoreUnmappedRegisters { get; set; }
+
+        [JsonPropertyName("store_trace_spans")]
+        public bool? StoreTraceSpans { get; set; }
 
         [JsonPropertyName("device_pairs")]
         public List<DevicePairDto>? DevicePairs { get; set; }
@@ -139,6 +160,12 @@ public class ManifestParser
 
         [JsonPropertyName("protocol")]
         public string? Protocol { get; set; }
+
+        [JsonPropertyName("client_name")]
+        public string? ClientName { get; set; }
+
+        [JsonPropertyName("server_name")]
+        public string? ServerName { get; set; }
 
         [JsonPropertyName("client_ip")]
         public string? ClientIp { get; set; }

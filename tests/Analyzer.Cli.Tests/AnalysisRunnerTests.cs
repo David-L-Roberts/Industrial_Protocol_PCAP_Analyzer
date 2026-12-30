@@ -134,16 +134,351 @@ public class AnalysisRunnerTests : IDisposable
         Assert.Equal(1, summary.SuccessTransactions);
         Assert.Equal(0, summary.ErrorTransactions);
         Assert.Equal(1, summary.DataPointsPersisted);
+        Assert.Equal(1, summary.TraceSpansPersisted);
 
         Assert.NotNull(fakeSink.InitializedSession);
         Assert.Equal("FAT_Substation_1", fakeSink.InitializedSession.Name);
         Assert.Equal("captures/archived_sample.pcap", fakeSink.InitializedSession.S3ObjectKey);
+        Assert.True(fakeSink.InitializedSession.StoreTraceSpans);
+        Assert.Equal(10000, fakeSink.InitializedSession.SboWindowMs);
         Assert.Equal(SessionStatus.Completed, fakeSink.CompletedStatus);
+
+        var persistedSpan = Assert.Single(fakeSink.TraceSpans);
+        var persistedTx = Assert.Single(fakeSink.Transactions);
+        var persistedDp = Assert.Single(fakeSink.DataPoints);
+        Assert.Equal(persistedSpan.TraceId, persistedTx.TraceId);
+        Assert.Equal(persistedSpan.SpanId, persistedTx.SpanId);
+        Assert.Equal(persistedSpan.TraceId, persistedDp.TraceId);
+        Assert.Equal(persistedSpan.SpanId, persistedDp.SpanId);
 
         string outputText = progressWriter.ToString();
         Assert.Contains("FAT_Substation_1", outputText);
         Assert.Contains("Total frames processed: 2", outputText);
         Assert.Contains("Transactions: 1", outputText);
+        Assert.Contains("Trace spans persisted: 1", outputText);
+    }
+
+    [Fact]
+    public async Task RunAnalysisAsync_WithDisableTracesOption_OverridesManifestAndOmitsTraceSpansSummary()
+    {
+        string pcapPath = Path.Combine(_tempDir, "no_traces_cli.pcap");
+        await File.WriteAllBytesAsync(pcapPath, [0x01, 0x02]);
+
+        string csvPath = Path.Combine(_tempDir, "no_traces_tags.csv");
+        await File.WriteAllTextAsync(csvPath, """
+            Protocol,Address,TagName,DataType,Endianness,ScaleMultiplier,ScaleOffset,Units,Description
+            ModbusTCP,HR:40001,Bus_Volts_A,UINT16,,0.1,0.0,kV,Phase A Bus Voltage
+            """);
+
+        string manifestPath = Path.Combine(_tempDir, "manifest_no_traces_cli.json");
+        var manifestObj = new
+        {
+            session_name = "SAT_NoTraces_CLI",
+            pcap_file = "no_traces_cli.pcap",
+            store_trace_spans = true,
+            device_pairs = new[]
+            {
+                new
+                {
+                    name = "RTAC_to_Relay",
+                    protocol = "ModbusTCP",
+                    client_ip = "10.0.1.10",
+                    server_ip = "10.0.1.20",
+                    client_protocol_address_id = (int?)null,
+                    server_protocol_address_id = (int?)1,
+                    tag_mapping_csv = "no_traces_tags.csv"
+                }
+            }
+        };
+        await File.WriteAllTextAsync(manifestPath, JsonSerializer.Serialize(manifestObj));
+
+        var clientIp = IPAddress.Parse("10.0.1.10");
+        var serverIp = IPAddress.Parse("10.0.1.20");
+        var t0 = new DateTime(2026, 10, 26, 12, 0, 0, DateTimeKind.Utc);
+        var frames = new List<DissectedFrame>
+        {
+            new(1, t0, clientIp, 50000, serverIp, 502, ProtocolType.ModbusTcp, [0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x01, 0x03, 0x00, 0x00, 0x00, 0x01]),
+            new(2, t0.AddMilliseconds(25), serverIp, 502, clientIp, 50000, ProtocolType.ModbusTcp, [0x00, 0x01, 0x00, 0x00, 0x00, 0x05, 0x01, 0x03, 0x02, 0x05, 0x64])
+        };
+
+        var fakeSink = new FakeDataSink();
+        var infraFactory = new FakeInfraFactory(fakeSink, new FakeFrameSource(frames), null);
+
+        var services = new ServiceCollection();
+        services.AddAnalyzerCoreServices();
+        services.AddSingleton<IAnalysisInfrastructureFactory>(infraFactory);
+        var sp = services.BuildServiceProvider();
+
+        var runner = sp.GetRequiredService<IAnalysisRunner>();
+        var options = new AnalysisOptions(
+            ManifestPath: manifestPath,
+            DbConnectionString: "Host=localhost;Database=test",
+            DisableTraces: true);
+
+        using var progressWriter = new StringWriter();
+        var summary = await runner.RunAnalysisAsync(options, progressWriter);
+
+        Assert.NotNull(fakeSink.InitializedSession);
+        Assert.False(fakeSink.InitializedSession.StoreTraceSpans);
+        Assert.Equal(0, summary.TraceSpansPersisted);
+        Assert.Empty(fakeSink.TraceSpans);
+        var tx = Assert.Single(fakeSink.Transactions);
+        var dp = Assert.Single(fakeSink.DataPoints);
+        Assert.Null(tx.TraceId);
+        Assert.Null(tx.SpanId);
+        Assert.Null(dp.TraceId);
+        Assert.Null(dp.SpanId);
+        Assert.DoesNotContain("Trace spans persisted:", progressWriter.ToString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunAnalysisAsync_Dnp3Pipeline_RespectsStoreTraceSpansAndWiresTagEngineIntoDecoder(bool disableTraces)
+    {
+        string pcapPath = Path.Combine(_tempDir, $"dnp3_traces_{disableTraces}.pcap");
+        await File.WriteAllBytesAsync(pcapPath, [0x01, 0x02]);
+
+        string csvPath = Path.Combine(_tempDir, $"dnp3_tags_{disableTraces}.csv");
+        await File.WriteAllTextAsync(csvPath, """
+            Protocol,Address,TagName,DataType,Endianness,ScaleMultiplier,ScaleOffset,Units,Description
+            DNP3,G30V02:Idx0,Feeder_MW,INT16,,0.01,0.0,MW,Feeder Active Power
+            """);
+
+        string manifestPath = Path.Combine(_tempDir, $"dnp3_manifest_{disableTraces}.json");
+        var manifestObj = new
+        {
+            session_name = $"SAT_Dnp3_Traces_{disableTraces}",
+            pcap_file = Path.GetFileName(pcapPath),
+            timeout_threshold_ms = 2000,
+            store_trace_spans = true,
+            device_pairs = new[]
+            {
+                new
+                {
+                    name = "Master_to_RTU",
+                    protocol = "DNP3",
+                    client_name = "SCADA_Master",
+                    server_name = "Substation_RTU",
+                    client_ip = "10.0.1.5",
+                    server_ip = "10.0.1.10",
+                    client_protocol_address_id = (int?)4,
+                    server_protocol_address_id = (int?)3,
+                    tag_mapping_csv = Path.GetFileName(csvPath)
+                }
+            }
+        };
+        await File.WriteAllTextAsync(manifestPath, JsonSerializer.Serialize(manifestObj));
+
+        var clientIp = IPAddress.Parse("10.0.1.5");
+        var serverIp = IPAddress.Parse("10.0.1.10");
+        var t0 = new DateTime(2026, 11, 22, 10, 0, 0, DateTimeKind.Utc);
+        var frames = new List<DissectedFrame>
+        {
+            new(1, t0, clientIp, 50100, serverIp, 20000, ProtocolType.Dnp3,
+                BuildDnp3LinkFrame(dst: 3, src: 4, [0xC1, 0x01, 30, 2, 0x00, 0x00, 0x00])),
+            new(2, t0.AddMilliseconds(30), serverIp, 20000, clientIp, 50100, ProtocolType.Dnp3,
+                BuildDnp3LinkFrame(dst: 4, src: 3, [0xC1, 0x81, 0x00, 0x00, 30, 2, 0x00, 0x00, 0x00, 0x01, 0xD2, 0x04]))
+        };
+
+        var fakeSink = new FakeDataSink();
+        var infraFactory = new FakeInfraFactory(fakeSink, new FakeFrameSource(frames), null);
+
+        var services = new ServiceCollection();
+        services.AddAnalyzerCoreServices();
+        services.AddSingleton<IAnalysisInfrastructureFactory>(infraFactory);
+        var sp = services.BuildServiceProvider();
+
+        var runner = sp.GetRequiredService<IAnalysisRunner>();
+        var options = new AnalysisOptions(
+            ManifestPath: manifestPath,
+            DbConnectionString: "Host=localhost;Database=test",
+            DisableTraces: disableTraces);
+
+        using var progressWriter = new StringWriter();
+        var summary = await runner.RunAnalysisAsync(options, progressWriter);
+
+        Assert.NotNull(fakeSink.InitializedSession);
+        Assert.Equal(!disableTraces, fakeSink.InitializedSession.StoreTraceSpans);
+        var tx = Assert.Single(fakeSink.Transactions);
+        var dp = Assert.Single(fakeSink.DataPoints);
+
+        if (disableTraces)
+        {
+            Assert.Equal(0, summary.TraceSpansPersisted);
+            Assert.Empty(fakeSink.TraceSpans);
+            Assert.Null(tx.TraceId);
+            Assert.Null(tx.SpanId);
+            Assert.Null(dp.TraceId);
+            Assert.Null(dp.SpanId);
+            Assert.DoesNotContain("Trace spans persisted:", progressWriter.ToString(), StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Equal(1, summary.TraceSpansPersisted);
+            var span = Assert.Single(fakeSink.TraceSpans);
+            Assert.Equal(span.TraceId, tx.TraceId);
+            Assert.Equal(span.SpanId, tx.SpanId);
+            Assert.Equal(span.TraceId, dp.TraceId);
+            Assert.Equal(span.SpanId, dp.SpanId);
+            Assert.Equal("Substation_RTU", span.ServiceName);
+            Assert.Equal("DNP3 FC01 Read", span.OperationName);
+            var tagEvent = Assert.Single(span.Events, e => e.Kind == SpanEventKind.TagValueChanged);
+            Assert.Equal("Feeder_MW", tagEvent.Fields["tag_name"]);
+            Assert.Contains("Trace spans persisted: 1", progressWriter.ToString(), StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData(500, true)]
+    [InlineData(100, false)]
+    public async Task RunAnalysisAsync_Dnp3SboWindowFromManifest_ControlsOperateParentLinking(
+        int sboWindowMs,
+        bool expectedLinked)
+    {
+        string pcapPath = Path.Combine(_tempDir, $"dnp3_sbo_{sboWindowMs}.pcap");
+        await File.WriteAllBytesAsync(pcapPath, [0x01, 0x02]);
+
+        string manifestPath = Path.Combine(_tempDir, $"dnp3_sbo_manifest_{sboWindowMs}.json");
+        var manifestObj = new
+        {
+            session_name = $"SAT_Dnp3_SBO_{sboWindowMs}",
+            pcap_file = Path.GetFileName(pcapPath),
+            timeout_threshold_ms = 2000,
+            sbo_window_ms = sboWindowMs,
+            store_trace_spans = true,
+            device_pairs = new[]
+            {
+                new
+                {
+                    name = "Master_to_RTU",
+                    protocol = "DNP3",
+                    client_ip = "10.0.1.5",
+                    server_ip = "10.0.1.10",
+                    client_protocol_address_id = (int?)4,
+                    server_protocol_address_id = (int?)3
+                }
+            }
+        };
+        await File.WriteAllTextAsync(manifestPath, JsonSerializer.Serialize(manifestObj));
+
+        var clientIp = IPAddress.Parse("10.0.1.5");
+        var serverIp = IPAddress.Parse("10.0.1.10");
+        var t0 = new DateTime(2026, 11, 22, 10, 0, 0, DateTimeKind.Utc);
+
+        byte[] selectReq = [0xC1, 0x03, 12, 1, 0x17, 0x01, 0x01, 0x03, 0x01, 0x64, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00];
+        byte[] selectResp = [0xC1, 0x81, 0x00, 0x00, 12, 1, 0x17, 0x01, 0x01, 0x03, 0x01, 0x64, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00];
+        byte[] operateReq = [0xC2, 0x04, 12, 1, 0x17, 0x01, 0x01, 0x03, 0x01, 0x64, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00];
+        byte[] operateResp = [0xC2, 0x81, 0x00, 0x00, 12, 1, 0x17, 0x01, 0x01, 0x03, 0x01, 0x64, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00];
+
+        var frames = new List<DissectedFrame>
+        {
+            new(1, t0, clientIp, 50100, serverIp, 20000, ProtocolType.Dnp3, BuildDnp3LinkFrame(3, 4, selectReq)),
+            new(2, t0.AddMilliseconds(10), serverIp, 20000, clientIp, 50100, ProtocolType.Dnp3, BuildDnp3LinkFrame(4, 3, selectResp)),
+            // Operate arrives 200ms after Select response (within 500ms, outside 100ms)
+            new(3, t0.AddMilliseconds(210), clientIp, 50100, serverIp, 20000, ProtocolType.Dnp3, BuildDnp3LinkFrame(3, 4, operateReq)),
+            new(4, t0.AddMilliseconds(220), serverIp, 20000, clientIp, 50100, ProtocolType.Dnp3, BuildDnp3LinkFrame(4, 3, operateResp))
+        };
+
+        var fakeSink = new FakeDataSink();
+        var infraFactory = new FakeInfraFactory(fakeSink, new FakeFrameSource(frames), null);
+
+        var services = new ServiceCollection();
+        services.AddAnalyzerCoreServices();
+        services.AddSingleton<IAnalysisInfrastructureFactory>(infraFactory);
+        var sp = services.BuildServiceProvider();
+
+        var runner = sp.GetRequiredService<IAnalysisRunner>();
+        await runner.RunAnalysisAsync(new AnalysisOptions(manifestPath, "Host=localhost;Database=test"));
+
+        Assert.Equal(sboWindowMs, fakeSink.InitializedSession!.SboWindowMs);
+        Assert.Equal(2, fakeSink.TraceSpans.Count);
+
+        var selectSpan = fakeSink.TraceSpans[0];
+        var operateSpan = fakeSink.TraceSpans[1];
+        Assert.Equal("DNP3 FC03 Select", selectSpan.OperationName);
+        Assert.Equal("DNP3 FC04 Operate", operateSpan.OperationName);
+        Assert.Equal(expectedLinked, operateSpan.Attributes["dnp3.sbo_linked"]);
+
+        if (expectedLinked)
+        {
+            Assert.Equal(selectSpan.TraceId, operateSpan.TraceId);
+            Assert.Equal(selectSpan.SpanId, operateSpan.ParentSpanId);
+        }
+        else
+        {
+            Assert.NotEqual(selectSpan.TraceId, operateSpan.TraceId);
+            Assert.Null(operateSpan.ParentSpanId);
+        }
+    }
+
+    private static byte[] BuildDnp3LinkFrame(ushort dst, ushort src, ReadOnlySpan<byte> appFragment)
+    {
+        int userDataLen = 1 + appFragment.Length;
+        byte[] userBytes = new byte[userDataLen];
+        userBytes[0] = 0xC0;
+        appFragment.CopyTo(userBytes.AsSpan(1));
+
+        int numBlocks = (userDataLen + 15) / 16;
+        byte[] frame = new byte[10 + userDataLen + (numBlocks * 2)];
+        frame[0] = 0x05;
+        frame[1] = 0x64;
+        frame[2] = (byte)(5 + userDataLen);
+        frame[3] = 0xC4;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(4, 2), dst);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(6, 2), src);
+        frame[8] = 0xAA;
+        frame[9] = 0xBB;
+
+        int srcOffset = 0;
+        int dstOffset = 10;
+        while (srcOffset < userDataLen)
+        {
+            int chunkLen = Math.Min(16, userDataLen - srcOffset);
+            userBytes.AsSpan(srcOffset, chunkLen).CopyTo(frame.AsSpan(dstOffset, chunkLen));
+            dstOffset += chunkLen + 2;
+            srcOffset += chunkLen;
+        }
+
+        return frame;
+    }
+
+    [Fact]
+    public async Task RunAnalysisAsync_WithManifestStoreTraceSpansFalse_PersistsOptOutAndOmitsTraceSpansSummary()
+    {
+        string pcapPath = Path.Combine(_tempDir, "no_traces_manifest.pcap");
+        await File.WriteAllBytesAsync(pcapPath, [0x01, 0x02]);
+
+        string manifestPath = Path.Combine(_tempDir, "manifest_no_traces.json");
+        var manifestObj = new
+        {
+            session_name = "SAT_NoTraces_Manifest",
+            pcap_file = "no_traces_manifest.pcap",
+            store_trace_spans = false,
+            device_pairs = Array.Empty<object>()
+        };
+        await File.WriteAllTextAsync(manifestPath, JsonSerializer.Serialize(manifestObj));
+
+        var fakeSink = new FakeDataSink();
+        var infraFactory = new FakeInfraFactory(fakeSink, new FakeFrameSource([]), null);
+
+        var services = new ServiceCollection();
+        services.AddAnalyzerCoreServices();
+        services.AddSingleton<IAnalysisInfrastructureFactory>(infraFactory);
+        var sp = services.BuildServiceProvider();
+
+        var runner = sp.GetRequiredService<IAnalysisRunner>();
+        var options = new AnalysisOptions(
+            ManifestPath: manifestPath,
+            DbConnectionString: "Host=localhost;Database=test");
+
+        using var progressWriter = new StringWriter();
+        var summary = await runner.RunAnalysisAsync(options, progressWriter);
+
+        Assert.NotNull(fakeSink.InitializedSession);
+        Assert.False(fakeSink.InitializedSession.StoreTraceSpans);
+        Assert.Equal(0, summary.TraceSpansPersisted);
+        Assert.DoesNotContain("Trace spans persisted:", progressWriter.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -419,8 +754,8 @@ public class AnalysisRunnerTests : IDisposable
         Assert.Equal(
             [
                 "  [00:05] Frames: 2 (1 matched) | Tx: 0 | Records: 0 | Capture time: 2026-10-26 12:00:05 UTC",
-                "  [00:10] Frames: 4 (3 matched) | Tx: 1 | Records: 1 | Capture time: 2026-10-26 12:00:10 UTC",
-                "  [01:05:00] Frames: 5 (4 matched) | Tx: 2 | Records: 2 | Capture time: 2026-10-26 12:00:10 UTC"
+                "  [00:10] Frames: 4 (3 matched) | Tx: 1 | Records: 2 | Capture time: 2026-10-26 12:00:10 UTC",
+                "  [01:05:00] Frames: 5 (4 matched) | Tx: 2 | Records: 4 | Capture time: 2026-10-26 12:00:10 UTC"
             ],
             statusLines);
 
@@ -547,6 +882,7 @@ public class AnalysisRunnerTests : IDisposable
         public List<ExtractedDataPointRecord> DataPoints { get; } = [];
         public List<CapturedCommandEventRecord> CommandEvents { get; } = [];
         public List<ModbusUnmappedRecord> UnmappedRegisters { get; } = [];
+        public List<TraceSpanRecord> TraceSpans { get; } = [];
         public SessionStatus? CompletedStatus { get; private set; }
 
         public Task InitializeSessionAsync(TestSession session, IEnumerable<DeviceEndpointPair> pairs, IEnumerable<TagDefinition> tags, CancellationToken ct)
@@ -561,6 +897,7 @@ public class AnalysisRunnerTests : IDisposable
             DataPoints.AddRange(batch.DataPoints);
             CommandEvents.AddRange(batch.CommandEvents);
             UnmappedRegisters.AddRange(batch.UnmappedRegisters);
+            TraceSpans.AddRange(batch.TraceSpans);
             return Task.CompletedTask;
         }
 

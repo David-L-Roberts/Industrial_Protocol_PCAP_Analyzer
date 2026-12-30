@@ -27,29 +27,36 @@ public class ModbusTcpDecoder : IProtocolDecoder
         byte UnitId,
         ModbusFunctionCode FunctionCode,
         ushort StartAddress,
-        ushort Quantity);
+        ushort Quantity,
+        TagChangeEventCollector? WriteTagCollector = null);
 
     private readonly record struct FrameExtractionContext(
         DissectedFrame Frame,
         DeviceEndpointPair Pair,
         TrafficDirection Direction,
         byte UnitId,
-        ModbusRegisterType RegisterType);
+        ModbusRegisterType RegisterType,
+        TraceId? TraceId,
+        SpanId? SpanId,
+        TagChangeEventCollector? TagChangeCollector);
 
     private readonly VirtualClockRedEngine _redEngine;
     private readonly TagResolutionEngine _tagEngine;
     private readonly bool _storeUnmappedRegisters;
+    private readonly bool _storeTraceSpans;
 
     public ModbusTcpDecoder(
         VirtualClockRedEngine redEngine,
         TagResolutionEngine tagEngine,
-        bool storeUnmappedRegisters = false)
+        bool storeUnmappedRegisters = false,
+        bool storeTraceSpans = true)
     {
         ArgumentNullException.ThrowIfNull(redEngine);
         ArgumentNullException.ThrowIfNull(tagEngine);
         _redEngine = redEngine;
         _tagEngine = tagEngine;
         _storeUnmappedRegisters = storeUnmappedRegisters;
+        _storeTraceSpans = storeTraceSpans;
     }
 
     public ProtocolType Protocol => ProtocolType.ModbusTcp;
@@ -71,6 +78,20 @@ public class ModbusTcpDecoder : IProtocolDecoder
 
         if (!TryValidateMbapAndPdu(payload, direction))
         {
+            TraceId? malformedTraceId = null;
+            SpanId? malformedSpanId = null;
+            List<TraceSpanRecord> malformedSpans = [];
+
+            if (_storeTraceSpans)
+            {
+                var ids = SpanCorrelationIds.Allocate(pair, frame.FrameNumber, SpanCorrelationRole.Malformed);
+                malformedTraceId = ids.TraceId;
+                malformedSpanId = ids.SpanId;
+                byte? unitIdForMalformed = payload.Length >= 7 ? payload[6] : null;
+                var metadata = new ModbusFrameMetadata(frame, pair, transactionId, unitIdForMalformed, functionCode);
+                malformedSpans.Add(ModbusSpanFactory.CreateMalformedSpan(metadata, direction, ids));
+            }
+
             var malformedTx = new ProtocolTransactionRecord(
                 Timestamp: frame.TimestampUtc,
                 SessionId: pair.SessionId,
@@ -82,9 +103,11 @@ public class ModbusTcpDecoder : IProtocolDecoder
                 DurationMs: null,
                 IsError: true,
                 ErrorType: TransactionErrorType.Malformed,
-                StatusCode: TransactionStatusCode.Malformed);
+                StatusCode: TransactionStatusCode.Malformed,
+                TraceId: malformedTraceId,
+                SpanId: malformedSpanId);
 
-            return new ProtocolDecodeOutput([malformedTx], [], [], []);
+            return new ProtocolDecodeOutput([malformedTx], [], [], [], malformedSpans);
         }
 
         ushort mbapLength = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(4, 2));
@@ -99,6 +122,7 @@ public class ModbusTcpDecoder : IProtocolDecoder
         var dataPoints = new List<ExtractedDataPointRecord>();
         var commandEvents = new List<CapturedCommandEventRecord>();
         var unmappedRegisters = new List<ModbusUnmappedRecord>();
+        var traceSpans = new List<TraceSpanRecord>();
 
         if (direction == TrafficDirection.ClientToServer)
         {
@@ -108,6 +132,19 @@ public class ModbusTcpDecoder : IProtocolDecoder
                 ushort quantity = BinaryPrimitives.ReadUInt16BigEndian(pdu.Slice(3, 2));
                 var context = new ModbusRequestContext(unitId, readFc, startAddress, quantity);
 
+                PendingSpanContext? spanContext = null;
+                if (_storeTraceSpans)
+                {
+                    var ids = SpanCorrelationIds.Allocate(pair, frame.FrameNumber, SpanCorrelationRole.Transaction);
+                    var metadata = new ModbusFrameMetadata(frame, pair, transactionId, unitId, rawFc);
+                    spanContext = ModbusSpanFactory.CreateRequestPendingSpanContext(
+                        metadata,
+                        ids,
+                        ToRegisterType(readFc),
+                        startAddress,
+                        quantity);
+                }
+
                 _redEngine.RegisterRequest(
                     sessionId: pair.SessionId,
                     devicePairId: pair.Id,
@@ -116,16 +153,32 @@ public class ModbusTcpDecoder : IProtocolDecoder
                     transactionId: transactionId,
                     functionCode: rawFc,
                     requestContext: context,
-                    correlationKey: correlationKey);
+                    correlationKey: correlationKey,
+                    spanContext: spanContext);
             }
             else if (!isException && TryParseWriteFunctionCode(rawFc, out var writeFc))
             {
+                TraceId? writeTraceId = null;
+                SpanId? writeSpanId = null;
+                TagChangeEventCollector? writeTagCollector = null;
+
+                if (_storeTraceSpans)
+                {
+                    var ids = SpanCorrelationIds.Allocate(pair, frame.FrameNumber, SpanCorrelationRole.Transaction);
+                    writeTraceId = ids.TraceId;
+                    writeSpanId = ids.SpanId;
+                    writeTagCollector = new TagChangeEventCollector();
+                }
+
                 var extractionContext = new FrameExtractionContext(
                     frame,
                     pair,
                     direction,
                     unitId,
-                    ToRegisterType(writeFc));
+                    ToRegisterType(writeFc),
+                    writeTraceId,
+                    writeSpanId,
+                    writeTagCollector);
 
                 ProcessWriteRequest(
                     extractionContext,
@@ -140,9 +193,11 @@ public class ModbusTcpDecoder : IProtocolDecoder
         }
         else
         {
+            var serverMetadata = new ModbusFrameMetadata(frame, pair, transactionId, unitId, baseFcByte);
             if (isException)
             {
-                var statusCode = MapExceptionStatusCode(pdu[1]);
+                byte exceptionCode = pdu[1];
+                var statusCode = MapExceptionStatusCode(exceptionCode);
                 if (_redEngine.TryCompleteResponse<ModbusRequestContext>(
                         devicePairId: pair.Id,
                         transactionId: transactionId,
@@ -152,14 +207,36 @@ public class ModbusTcpDecoder : IProtocolDecoder
                         isException: true,
                         statusCode: statusCode,
                         out var exTx,
-                        out _,
+                        out var reqContext,
+                        out var spanContext,
                         correlationKey: correlationKey))
                 {
                     transactions.Add(exTx);
+                    EmitMatchedResponseSpanIfTracing(
+                        traceSpans,
+                        frame,
+                        exTx,
+                        reqContext,
+                        spanContext,
+                        baseFcByte,
+                        isException: true,
+                        exceptionCode: exceptionCode,
+                        responseTagCollector: null);
+                }
+                else
+                {
+                    EmitOrphanSpanIfTracing(
+                        traceSpans,
+                        serverMetadata,
+                        TryResolveRegisterType(baseFcByte),
+                        isException: true,
+                        exceptionCode: exceptionCode,
+                        exceptionStatusCode: statusCode);
                 }
             }
             else if (TryParseReadFunctionCode(rawFc, out var readFc))
             {
+                var registerType = ToRegisterType(readFc);
                 if (_redEngine.TryCompleteResponse<ModbusRequestContext>(
                         devicePairId: pair.Id,
                         transactionId: transactionId,
@@ -170,9 +247,14 @@ public class ModbusTcpDecoder : IProtocolDecoder
                         statusCode: TransactionStatusCode.Success,
                         out var okTx,
                         out var reqContext,
+                        out var spanContext,
                         correlationKey: correlationKey))
                 {
                     transactions.Add(okTx);
+
+                    var responseTagCollector = _storeTraceSpans && spanContext is not null
+                        ? new TagChangeEventCollector()
+                        : null;
 
                     int byteCount = pdu[1];
                     ReadOnlySpan<byte> dataBytes = pdu.Slice(2, byteCount);
@@ -181,7 +263,10 @@ public class ModbusTcpDecoder : IProtocolDecoder
                         pair,
                         direction,
                         unitId,
-                        ToRegisterType(readFc));
+                        registerType,
+                        spanContext?.TraceId,
+                        spanContext?.SpanId,
+                        responseTagCollector);
 
                     if (IsBitFunction(readFc))
                     {
@@ -203,9 +288,30 @@ public class ModbusTcpDecoder : IProtocolDecoder
                             dataPoints,
                             unmappedRegisters);
                     }
+
+                    EmitMatchedResponseSpanIfTracing(
+                        traceSpans,
+                        frame,
+                        okTx,
+                        reqContext,
+                        spanContext,
+                        baseFcByte,
+                        isException: false,
+                        exceptionCode: null,
+                        responseTagCollector: responseTagCollector);
+                }
+                else
+                {
+                    EmitOrphanSpanIfTracing(
+                        traceSpans,
+                        serverMetadata,
+                        registerType,
+                        isException: false,
+                        exceptionCode: null,
+                        exceptionStatusCode: null);
                 }
             }
-            else if (TryParseWriteFunctionCode(rawFc, out _))
+            else if (TryParseWriteFunctionCode(rawFc, out var writeFc))
             {
                 if (_redEngine.TryCompleteResponse<ModbusRequestContext>(
                         devicePairId: pair.Id,
@@ -216,19 +322,98 @@ public class ModbusTcpDecoder : IProtocolDecoder
                         isException: false,
                         statusCode: TransactionStatusCode.Success,
                         out var okTx,
-                        out _,
+                        out var reqContext,
+                        out var spanContext,
                         correlationKey: correlationKey))
                 {
                     transactions.Add(okTx);
+                    EmitMatchedResponseSpanIfTracing(
+                        traceSpans,
+                        frame,
+                        okTx,
+                        reqContext,
+                        spanContext,
+                        baseFcByte,
+                        isException: false,
+                        exceptionCode: null,
+                        responseTagCollector: null);
                 }
+                else
+                {
+                    EmitOrphanSpanIfTracing(
+                        traceSpans,
+                        serverMetadata,
+                        ToRegisterType(writeFc),
+                        isException: false,
+                        exceptionCode: null,
+                        exceptionStatusCode: null);
+                }
+            }
+            else
+            {
+                EmitOrphanSpanIfTracing(
+                    traceSpans,
+                    serverMetadata,
+                    registerType: null,
+                    isException: false,
+                    exceptionCode: null,
+                    exceptionStatusCode: null);
             }
         }
 
-        return new ProtocolDecodeOutput(transactions, dataPoints, commandEvents, unmappedRegisters);
+        return new ProtocolDecodeOutput(transactions, dataPoints, commandEvents, unmappedRegisters, traceSpans);
     }
 
-    public IReadOnlyList<ProtocolTransactionRecord> FlushExpiredTimeouts(DateTime currentVirtualTime, bool isEndOfFile) =>
+    public TimeoutFlushOutput FlushExpiredTimeouts(DateTime currentVirtualTime, bool isEndOfFile) =>
         _redEngine.FlushExpiredTimeouts(currentVirtualTime, isEndOfFile);
+
+    private void EmitMatchedResponseSpanIfTracing(
+        List<TraceSpanRecord> traceSpans,
+        DissectedFrame frame,
+        ProtocolTransactionRecord transaction,
+        ModbusRequestContext reqContext,
+        PendingSpanContext? spanContext,
+        byte baseFunctionCode,
+        bool isException,
+        byte? exceptionCode,
+        TagChangeEventCollector? responseTagCollector)
+    {
+        if (!_storeTraceSpans || spanContext is null)
+        {
+            return;
+        }
+
+        traceSpans.Add(ModbusSpanFactory.CreateResponseSpan(
+            frame,
+            transaction,
+            spanContext,
+            baseFunctionCode,
+            isException,
+            exceptionCode,
+            reqContext.WriteTagCollector,
+            responseTagCollector));
+    }
+
+    private void EmitOrphanSpanIfTracing(
+        List<TraceSpanRecord> traceSpans,
+        ModbusFrameMetadata metadata,
+        ModbusRegisterType? registerType,
+        bool isException,
+        byte? exceptionCode,
+        TransactionStatusCode? exceptionStatusCode)
+    {
+        if (!_storeTraceSpans)
+        {
+            return;
+        }
+
+        traceSpans.Add(ModbusSpanFactory.CreateOrphanResponseSpan(
+            metadata,
+            registerType,
+            isException,
+            exceptionCode,
+            exceptionStatusCode));
+    }
 
     private void ProcessWriteRequest(
         FrameExtractionContext extractionContext,
@@ -243,17 +428,6 @@ public class ModbusTcpDecoder : IProtocolDecoder
         ushort startAddress = BinaryPrimitives.ReadUInt16BigEndian(pdu.Slice(1, 2));
         bool isSingleWrite = writeFc is ModbusFunctionCode.WriteSingleCoil or ModbusFunctionCode.WriteSingleRegister;
         ushort quantity = isSingleWrite ? (ushort)1 : BinaryPrimitives.ReadUInt16BigEndian(pdu.Slice(3, 2));
-
-        var reqContext = new ModbusRequestContext(extractionContext.UnitId, writeFc, startAddress, quantity);
-        _redEngine.RegisterRequest(
-            sessionId: extractionContext.Pair.SessionId,
-            devicePairId: extractionContext.Pair.Id,
-            frameNumber: extractionContext.Frame.FrameNumber,
-            timestampUtc: extractionContext.Frame.TimestampUtc,
-            transactionId: transactionId,
-            functionCode: (byte)writeFc,
-            requestContext: reqContext,
-            correlationKey: correlationKey);
 
         bool hasTag = TryFindMappedTag(extractionContext.Pair.Id, extractionContext.RegisterType, startAddress, out var tag);
         ProtocolAddress targetAddress = hasTag
@@ -312,7 +486,7 @@ public class ModbusTcpDecoder : IProtocolDecoder
                 unmappedRegisters);
         }
 
-        commandEvents.Add(new CapturedCommandEventRecord(
+        var commandEvent = new CapturedCommandEventRecord(
             Timestamp: extractionContext.Frame.TimestampUtc,
             SessionId: extractionContext.Pair.SessionId,
             DevicePairId: extractionContext.Pair.Id,
@@ -327,7 +501,50 @@ public class ModbusTcpDecoder : IProtocolDecoder
             PulseOnMs: null,
             PulseOffMs: null,
             UnscaledCommandValue: unscaledCommandValue,
-            RawPduBytes: extractionContext.Frame.RawApplicationPayload.ToArray()));
+            RawPduBytes: extractionContext.Frame.RawApplicationPayload.ToArray(),
+            TraceId: extractionContext.TraceId,
+            SpanId: extractionContext.SpanId);
+
+        commandEvents.Add(commandEvent);
+
+        PendingSpanContext? spanContext = null;
+        if (_storeTraceSpans &&
+            extractionContext.TraceId.HasValue &&
+            extractionContext.SpanId.HasValue)
+        {
+            var ids = new SpanCorrelationIds(extractionContext.TraceId.Value, extractionContext.SpanId.Value);
+            var metadata = new ModbusFrameMetadata(
+                extractionContext.Frame,
+                extractionContext.Pair,
+                transactionId,
+                extractionContext.UnitId,
+                (byte)writeFc);
+            spanContext = ModbusSpanFactory.CreateRequestPendingSpanContext(
+                metadata,
+                ids,
+                extractionContext.RegisterType,
+                startAddress,
+                quantity,
+                writeCommand: commandEvent,
+                writeTagCollector: extractionContext.TagChangeCollector);
+        }
+
+        var reqContext = new ModbusRequestContext(
+            extractionContext.UnitId,
+            writeFc,
+            startAddress,
+            quantity,
+            extractionContext.TagChangeCollector);
+        _redEngine.RegisterRequest(
+            sessionId: extractionContext.Pair.SessionId,
+            devicePairId: extractionContext.Pair.Id,
+            frameNumber: extractionContext.Frame.FrameNumber,
+            timestampUtc: extractionContext.Frame.TimestampUtc,
+            transactionId: transactionId,
+            functionCode: (byte)writeFc,
+            requestContext: reqContext,
+            correlationKey: correlationKey,
+            spanContext: spanContext);
     }
 
     private double? ExtractRegistersAndComputeCommandValue(
@@ -380,7 +597,7 @@ public class ModbusTcpDecoder : IProtocolDecoder
             {
                 double? unscaledNumeric = tag.DataType == TagDataType.Bool ? null : (bitValue ? 1.0 : 0.0);
                 bool? boolVal = tag.DataType == TagDataType.Bool ? bitValue : null;
-                ProjectTagPoint(context, tag.ProtocolAddress, unscaledNumeric, boolVal, rawHex, dataPoints);
+                ProjectTagPoint(context, tag, unscaledNumeric, boolVal, rawHex, dataPoints);
             }
             else
             {
@@ -414,12 +631,12 @@ public class ModbusTcpDecoder : IProtocolDecoder
                     if (tag.DataType == TagDataType.Bool)
                     {
                         bool boolVal = BinaryPrimitives.ReadUInt16BigEndian(rawSlice) != 0;
-                        ProjectTagPoint(context, tag.ProtocolAddress, null, boolVal, rawHex, dataPoints);
+                        ProjectTagPoint(context, tag, null, boolVal, rawHex, dataPoints);
                     }
                     else
                     {
                         double unscaled = UnpackNumericRegister(tag.DataType, tag.Endianness, rawSlice);
-                        ProjectTagPoint(context, tag.ProtocolAddress, unscaled, null, rawHex, dataPoints);
+                        ProjectTagPoint(context, tag, unscaled, null, rawHex, dataPoints);
                     }
 
                     regIndex += registerWidth;
@@ -440,7 +657,7 @@ public class ModbusTcpDecoder : IProtocolDecoder
 
     private void ProjectTagPoint(
         FrameExtractionContext context,
-        ProtocolAddress protocolAddress,
+        TagDefinition tag,
         double? unscaledNumericValue,
         bool? booleanValue,
         string rawHex,
@@ -449,7 +666,7 @@ public class ModbusTcpDecoder : IProtocolDecoder
         if (_tagEngine.TryResolveAndProject(
                 sessionId: context.Pair.SessionId,
                 devicePairId: context.Pair.Id,
-                protocolAddress: protocolAddress,
+                protocolAddress: tag.ProtocolAddress,
                 packetTimestamp: context.Frame.TimestampUtc,
                 eventTimestamp: null,
                 frameNumber: context.Frame.FrameNumber,
@@ -460,7 +677,12 @@ public class ModbusTcpDecoder : IProtocolDecoder
                 qualityFlags: PointQualityFlags.Online,
                 out var dp))
         {
-            dataPoints.Add(dp);
+            var stamped = context.TraceId.HasValue && context.SpanId.HasValue
+                ? dp with { TraceId = context.TraceId, SpanId = context.SpanId }
+                : dp;
+
+            dataPoints.Add(stamped);
+            context.TagChangeCollector?.Record(tag, stamped);
         }
     }
 
@@ -642,6 +864,13 @@ public class ModbusTcpDecoder : IProtocolDecoder
             or ModbusFunctionCode.ReadDiscreteInputs
             or ModbusFunctionCode.WriteSingleCoil
             or ModbusFunctionCode.WriteMultipleCoils;
+
+    private static ModbusRegisterType? TryResolveRegisterType(byte baseFunctionCode) =>
+        TryParseReadFunctionCode(baseFunctionCode, out var readFc)
+            ? ToRegisterType(readFc)
+            : TryParseWriteFunctionCode(baseFunctionCode, out var writeFc)
+                ? ToRegisterType(writeFc)
+                : null;
 
     private static ModbusRegisterType ToRegisterType(ModbusFunctionCode functionCode) =>
         functionCode switch

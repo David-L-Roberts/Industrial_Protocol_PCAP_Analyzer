@@ -38,10 +38,20 @@ public static class AnalyzerServiceCollectionExtensions
             var tagEngine = sp.GetRequiredService<TagResolutionEngine>();
             var session = sp.GetService<TestSession>();
             bool storeUnmapped = session?.StoreUnmappedRegisters ?? false;
-            return new ModbusTcpDecoder(redEngine, tagEngine, storeUnmapped);
+            bool storeTraceSpans = session?.StoreTraceSpans ?? true;
+            return new ModbusTcpDecoder(redEngine, tagEngine, storeUnmapped, storeTraceSpans);
         });
 
-        services.AddTransient<Dnp3Decoder>();
+        services.AddTransient<Dnp3Decoder>(sp =>
+        {
+            var redEngine = sp.GetRequiredService<VirtualClockRedEngine>();
+            var handlerRegistry = sp.GetRequiredService<Dnp3HandlerRegistry>();
+            var tagEngine = sp.GetService<TagResolutionEngine>();
+            var session = sp.GetService<TestSession>();
+            bool storeTraceSpans = session?.StoreTraceSpans ?? true;
+            int sboWindowMs = session?.SboWindowMs ?? Dnp3Decoder.DefaultSboWindowMs;
+            return new Dnp3Decoder(redEngine, handlerRegistry, tagEngine, storeTraceSpans, sboWindowMs);
+        });
 
         services.AddTransient<IProtocolDecoder>(sp => sp.GetRequiredService<ModbusTcpDecoder>());
         services.AddTransient<IProtocolDecoder>(sp => sp.GetRequiredService<Dnp3Decoder>());

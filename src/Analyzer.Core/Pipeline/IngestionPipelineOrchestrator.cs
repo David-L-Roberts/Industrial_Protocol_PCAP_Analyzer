@@ -60,10 +60,7 @@ public class IngestionPipelineOrchestrator
                 DevicePairCount: devicePairs.Count,
                 TagCount: tags.Count));
 
-            var transactions = new List<ProtocolTransactionRecord>();
-            var dataPoints = new List<ExtractedDataPointRecord>();
-            var commandEvents = new List<CapturedCommandEventRecord>();
-            var unmappedRegisters = new List<ModbusUnmappedRecord>();
+            var buffer = new BatchBuffer();
 
             DateTime lastVirtualTime = DateTime.UnixEpoch;
             long totalFrames = 0;
@@ -76,6 +73,7 @@ public class IngestionPipelineOrchestrator
             long dataPointsPersisted = 0;
             long commandEventsPersisted = 0;
             long unmappedRegistersPersisted = 0;
+            long traceSpansPersisted = 0;
 
             void TallyTransactions(IReadOnlyList<ProtocolTransactionRecord> txList)
             {
@@ -103,6 +101,26 @@ public class IngestionPipelineOrchestrator
                 }
             }
 
+            void AccumulateTraceSpans(IReadOnlyList<TraceSpanRecord> spans)
+            {
+                if (session.StoreTraceSpans && spans.Count > 0)
+                {
+                    buffer.TraceSpans.AddRange(spans);
+                    traceSpansPersisted += spans.Count;
+                }
+            }
+
+            void AccumulateTimeouts(TimeoutFlushOutput flushed)
+            {
+                if (flushed.Transactions.Count > 0)
+                {
+                    buffer.Transactions.AddRange(flushed.Transactions);
+                    TallyTransactions(flushed.Transactions);
+                }
+
+                AccumulateTraceSpans(flushed.TraceSpans);
+            }
+
             await foreach (var frame in _frameSource.ReadFramesAsync(pcapFilePath, ct))
             {
                 totalFrames++;
@@ -116,43 +134,39 @@ public class IngestionPipelineOrchestrator
                     {
                         foreach (var registeredDecoder in _decodersByProtocol.Values)
                         {
-                            var expiredTimeouts = registeredDecoder.FlushExpiredTimeouts(frame.TimestampUtc, isEndOfFile: false);
-                            if (expiredTimeouts.Count > 0)
-                            {
-                                transactions.AddRange(expiredTimeouts);
-                                TallyTransactions(expiredTimeouts);
-                            }
+                            AccumulateTimeouts(registeredDecoder.FlushExpiredTimeouts(frame.TimestampUtc, isEndOfFile: false));
                         }
 
                         var output = decoder.ProcessFrame(frame, matchedPair, direction);
                         if (output.Transactions.Count > 0)
                         {
-                            transactions.AddRange(output.Transactions);
+                            buffer.Transactions.AddRange(output.Transactions);
                             TallyTransactions(output.Transactions);
                         }
 
                         if (output.DataPoints.Count > 0)
                         {
-                            dataPoints.AddRange(output.DataPoints);
+                            buffer.DataPoints.AddRange(output.DataPoints);
                             dataPointsPersisted += output.DataPoints.Count;
                         }
 
                         if (output.CommandEvents.Count > 0)
                         {
-                            commandEvents.AddRange(output.CommandEvents);
+                            buffer.CommandEvents.AddRange(output.CommandEvents);
                             commandEventsPersisted += output.CommandEvents.Count;
                         }
 
                         if (session.StoreUnmappedRegisters && output.UnmappedRegisters.Count > 0)
                         {
-                            unmappedRegisters.AddRange(output.UnmappedRegisters);
+                            buffer.UnmappedRegisters.AddRange(output.UnmappedRegisters);
                             unmappedRegistersPersisted += output.UnmappedRegisters.Count;
                         }
 
-                        int totalBuffered = transactions.Count + dataPoints.Count + commandEvents.Count + unmappedRegisters.Count;
-                        if (totalBuffered >= _batchSize)
+                        AccumulateTraceSpans(output.TraceSpans);
+
+                        if (buffer.TotalCount >= _batchSize)
                         {
-                            await FlushBatchAsync(transactions, dataPoints, commandEvents, unmappedRegisters, ct);
+                            await FlushBatchAsync(buffer, ct);
                         }
                     }
                 }
@@ -164,23 +178,18 @@ public class IngestionPipelineOrchestrator
                     TotalFramesProcessed: totalFrames,
                     MatchedFramesProcessed: matchedFrames,
                     TotalTransactions: totalTransactions,
-                    TotalRecordsPersisted: dataPointsPersisted + commandEventsPersisted + unmappedRegistersPersisted,
+                    TotalRecordsPersisted: dataPointsPersisted + commandEventsPersisted + unmappedRegistersPersisted + traceSpansPersisted,
                     LatestFrameTimestampUtc: lastVirtualTime));
             }
 
             foreach (var decoder in _decodersByProtocol.Values)
             {
-                var eofTimeouts = decoder.FlushExpiredTimeouts(lastVirtualTime, isEndOfFile: true);
-                if (eofTimeouts.Count > 0)
-                {
-                    transactions.AddRange(eofTimeouts);
-                    TallyTransactions(eofTimeouts);
-                }
+                AccumulateTimeouts(decoder.FlushExpiredTimeouts(lastVirtualTime, isEndOfFile: true));
             }
 
-            if (transactions.Count > 0 || dataPoints.Count > 0 || commandEvents.Count > 0 || unmappedRegisters.Count > 0)
+            if (buffer.TotalCount > 0)
             {
-                await FlushBatchAsync(transactions, dataPoints, commandEvents, unmappedRegisters, ct);
+                await FlushBatchAsync(buffer, ct);
             }
 
             progress?.Report(new PipelineProgress(PipelinePhase.FinalizingSession));
@@ -199,7 +208,8 @@ public class IngestionPipelineOrchestrator
                 CommandEventsPersisted: commandEventsPersisted,
                 UnmappedRegistersPersisted: unmappedRegistersPersisted,
                 SessionId: session.Id,
-                S3ObjectKey: session.S3ObjectKey);
+                S3ObjectKey: session.S3ObjectKey,
+                TraceSpansPersisted: traceSpansPersisted);
         }
         catch (Exception)
         {
@@ -216,25 +226,42 @@ public class IngestionPipelineOrchestrator
         }
     }
 
-    private async Task FlushBatchAsync(
-        List<ProtocolTransactionRecord> transactions,
-        List<ExtractedDataPointRecord> dataPoints,
-        List<CapturedCommandEventRecord> commandEvents,
-        List<ModbusUnmappedRecord> unmappedRegisters,
-        CancellationToken ct)
+    private async Task FlushBatchAsync(BatchBuffer buffer, CancellationToken ct)
     {
-        var batch = new ProtocolDecodeOutput(
-            Transactions: transactions.ToArray(),
-            DataPoints: dataPoints.ToArray(),
-            CommandEvents: commandEvents.ToArray(),
-            UnmappedRegisters: unmappedRegisters.ToArray());
+        await _dataSink.WriteBatchAsync(buffer.DrainToOutput(), ct);
+    }
 
-        await _dataSink.WriteBatchAsync(batch, ct);
+    private sealed class BatchBuffer
+    {
+        public List<ProtocolTransactionRecord> Transactions { get; } = [];
+        public List<ExtractedDataPointRecord> DataPoints { get; } = [];
+        public List<CapturedCommandEventRecord> CommandEvents { get; } = [];
+        public List<ModbusUnmappedRecord> UnmappedRegisters { get; } = [];
+        public List<TraceSpanRecord> TraceSpans { get; } = [];
 
-        transactions.Clear();
-        dataPoints.Clear();
-        commandEvents.Clear();
-        unmappedRegisters.Clear();
+        public int TotalCount =>
+            Transactions.Count +
+            DataPoints.Count +
+            CommandEvents.Count +
+            UnmappedRegisters.Count +
+            TraceSpans.Count;
+
+        public ProtocolDecodeOutput DrainToOutput()
+        {
+            var batch = new ProtocolDecodeOutput(
+                Transactions: Transactions.ToArray(),
+                DataPoints: DataPoints.ToArray(),
+                CommandEvents: CommandEvents.ToArray(),
+                UnmappedRegisters: UnmappedRegisters.ToArray(),
+                TraceSpans: TraceSpans.ToArray());
+
+            Transactions.Clear();
+            DataPoints.Clear();
+            CommandEvents.Clear();
+            UnmappedRegisters.Clear();
+            TraceSpans.Clear();
+            return batch;
+        }
     }
 
     private static bool TryMatchDevicePair(

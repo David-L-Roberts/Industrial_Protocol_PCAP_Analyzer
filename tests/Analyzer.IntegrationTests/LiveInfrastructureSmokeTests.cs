@@ -3,12 +3,14 @@ using Analyzer.Infrastructure.Dissection;
 using Analyzer.Infrastructure.Storage;
 using Analyzer.IntegrationTests.Attributes;
 using Analyzer.IntegrationTests.Configuration;
+using Analyzer.IntegrationTests.Persistence;
 using Minio;
 using Minio.DataModel.Args;
 using Npgsql;
 
 namespace Analyzer.IntegrationTests;
 
+[Collection(TimescaleDbCollection.Name)]
 [IntegrationTrait]
 public class LiveInfrastructureSmokeTests
 {
@@ -36,7 +38,8 @@ public class LiveInfrastructureSmokeTests
             "red_transactions",
             "tag_values",
             "captured_command_events",
-            "modbus_raw_unmapped"
+            "modbus_raw_unmapped",
+            "trace_spans"
         ];
 
         foreach (var table in expectedTables)
@@ -48,7 +51,7 @@ public class LiveInfrastructureSmokeTests
             var regClass = await tableCmd.ExecuteScalarAsync() as string;
             Assert.False(
                 string.IsNullOrWhiteSpace(regClass),
-                $"Expected table 'public.{table}' from 001_init_timescaledb.sql to exist in TimescaleDB.");
+                $"Expected table 'public.{table}' to exist in TimescaleDB.");
         }
     }
 
