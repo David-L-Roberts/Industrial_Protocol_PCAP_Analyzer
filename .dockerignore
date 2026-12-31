@@ -1,0 +1,9 @@
+# Exclude all repository files by default (git metadata, source, tests,
+# local captures, and unrelated publish targets) so only the pre-built
+# framework-dependent linux-x64 CLI publish artifacts enter the Docker
+# build context.
+**
+!publish
+publish/*
+!publish/linux-cli
+!publish/linux-cli/**
