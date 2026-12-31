@@ -61,6 +61,26 @@ services:
       - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./docker/grafana/dashboards:/etc/grafana/dashboards:ro
 
+  cli:
+    profiles:
+      - cli
+    image: ${ANALYZER_CLI_IMAGE:-protocol-analyzer-cli:latest}
+    container_name: protocol_analyzer_cli
+    restart: unless-stopped
+    init: true
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    environment:
+      TIMESCALE_CONNECTION_STRING: "Host=timescaledb;Port=5432;Database=${POSTGRES_DB:-protocol_analyzer};Username=${POSTGRES_USER:-analyzer};Password=${POSTGRES_PASSWORD:-analyzer_dev_password}"
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_BUCKET: ${MINIO_BUCKET:-pcap-captures}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin_dev_password}
+      MINIO_USE_SSL: ${MINIO_USE_SSL:-false}
+    volumes:
+      - ${ANALYZER_DATA_DIR:-./data}:/data:ro
+
 volumes:
   timescaledb_data:
   minio_data:

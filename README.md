@@ -20,6 +20,8 @@ docker compose up -d
 docker compose ps
 ```
 
+> **Optional CLI container:** `docker compose up -d` starts only the core infrastructure services above. To also start the containerized CLI (`protocol_analyzer_cli`), pass `--profile cli` — see [Containerized CLI Deployment (Docker & Offline FAT/SAT)](#containerized-cli-deployment-docker--offline-fatsat).
+
 #### Default Service Endpoints and Credentials
 
 | Service | Port | Default Credentials | Notes |
@@ -260,6 +262,108 @@ Even with a self-contained single-file `.exe`, the application interacts with ex
    - Manifest paths (`--manifest`) can be relative to your current working directory or absolute.
    - Paths referenced *inside* the manifest JSON (such as `pcap_file` and `tag_mapping_csv`) resolve relative to the manifest file's parent folder.
 
+
+---
+
+## Containerized CLI Deployment (Docker & Offline FAT/SAT)
+
+The CLI can be packaged into a lightweight Debian Bookworm .NET 8 runtime image (`mcr.microsoft.com/dotnet/runtime:8.0`) with `tshark` pre-installed, transferred offline via `docker save` / `docker load`, and deployed alongside TimescaleDB (and optionally MinIO) using the opt-in `cli` Docker Compose profile.
+
+### 1. Publish the Framework-Dependent Linux CLI
+
+From the repository root, publish the `linux-x64` framework-dependent CLI output:
+
+```bash
+dotnet publish src/Analyzer.Cli/Analyzer.Cli.csproj \
+  -c Release \
+  -r linux-x64 \
+  --no-self-contained \
+  -o publish/linux-cli/
+```
+
+### 2. Build the Docker Image
+
+Build from the repository root so `.dockerignore` excludes source, tests, captures, and unrelated publish targets, sending only `publish/linux-cli/` to the Docker daemon:
+
+```bash
+docker build -f docker/cli/Dockerfile -t protocol-analyzer-cli:latest .
+```
+
+- To tag a versioned release, replace `:latest` with your release tag and set `ANALYZER_CLI_IMAGE` in `.env` accordingly.
+- On `arm64` Docker hosts, pass `--platform linux/amd64` to match the pre-built `linux-x64` binary.
+
+### 3. Offline FAT/SAT Image Transfer (`docker save` / `docker load`)
+
+The `cli` Compose service uses an `image:` reference only (with no `build:` section), so air-gapped FAT/SAT hosts require no .NET SDK, source code, or internet access.
+
+On the connected build machine:
+
+```bash
+docker save -o protocol-analyzer-cli.tar protocol-analyzer-cli:latest
+```
+
+Transfer `protocol-analyzer-cli.tar` (along with `docker-compose.yml`, `docker/`, and `.env` if customized) to the target FAT/SAT host, then load the image:
+
+```bash
+docker load -i protocol-analyzer-cli.tar
+```
+
+### 4. Mount Inputs & Start the `cli` Compose Profile
+
+Place your session manifest JSON, tag-mapping CSV files, and PCAP/PCAPNG captures under `./data` (gitignored by default), or set `ANALYZER_DATA_DIR` in `.env` to point to another host directory. That directory is bind-mounted read-only at `/data`, which is the container's default working directory, so relative `pcap_file` and `tag_mapping_csv` paths inside manifests resolve immediately.
+
+Start the full infrastructure stack together with the CLI container:
+
+```bash
+docker compose --profile cli up -d
+```
+
+Or start only TimescaleDB and the CLI container (keeping MinIO optional):
+
+```bash
+docker compose --profile cli up -d cli
+```
+
+Check container status:
+
+```bash
+docker compose --profile cli ps
+```
+
+### 5. Run Interactive `TestSession` Analyses
+
+Attach an interactive shell to the running `protocol_analyzer_cli` container:
+
+```bash
+docker exec -it protocol_analyzer_cli bash
+```
+
+Inside the container:
+- Runtime user is non-root `app` (UID `1654`), working directory is `/data`, `TSHARK_PATH=/usr/bin/tshark`, and both `Analyzer.Cli` and the lowercase `analyzer` alias are available on `PATH` from any directory.
+- Internal-network connection variables are pre-wired from Compose: `TIMESCALE_CONNECTION_STRING`, `MINIO_ENDPOINT`, `MINIO_BUCKET`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, and `MINIO_USE_SSL`.
+
+#### TimescaleDB-Only `TestSession` (No MinIO Archiving)
+
+```bash
+analyzer analyze \
+  --manifest session_manifest.json \
+  --db "$TIMESCALE_CONNECTION_STRING"
+```
+
+#### `TestSession` with MinIO PCAP Archiving
+
+```bash
+analyzer analyze \
+  --manifest session_manifest.json \
+  --db "$TIMESCALE_CONNECTION_STRING" \
+  --s3-endpoint "$MINIO_ENDPOINT" \
+  --s3-bucket "$MINIO_BUCKET" \
+  --s3-access-key "$MINIO_ACCESS_KEY" \
+  --s3-secret-key "$MINIO_SECRET_KEY" \
+  --s3-ssl "$MINIO_USE_SSL"
+```
+
+> `Analyzer.Cli` and `analyzer` can be used interchangeably.
 
 ---
 
@@ -597,5 +701,7 @@ Key configuration settings:
 | `MINIO_ROOT_PASSWORD` | `minioadmin_dev_password` | MinIO secret key |
 | `MINIO_BUCKET` | `pcap-captures` | Target bucket for captures |
 | `MINIO_USE_SSL` | `false` | Enable SSL for MinIO |
+| `ANALYZER_CLI_IMAGE` | `protocol-analyzer-cli:latest` | Docker image tag used by the opt-in `cli` Compose service |
+| `ANALYZER_DATA_DIR` | `./data` | Host directory bind-mounted read-only to `/data` in `protocol_analyzer_cli` |
 | `TSHARK_PATH` | `C:\Program Files\Wireshark\tshark.exe` (or `tshark`) | Path to `tshark` executable |
 | `KEEP_TEST_DATA` | `false` | When `false` (default), all test session rows in TimescaleDB and objects in MinIO are automatically cleaned up after tests run. Set to `true` to keep test data for inspection in pgAdmin (`http://localhost:5050`), MinIO Console (`http://localhost:9001`), or Grafana (`http://localhost:3000`). |

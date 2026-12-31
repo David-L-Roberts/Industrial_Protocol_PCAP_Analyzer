@@ -89,3 +89,6 @@ Thumbs.db
 
 # Misc
 manifest.generation/
+
+# Local CLI container input mount (default ANALYZER_DATA_DIR)
+/data/
