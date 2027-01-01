@@ -20,7 +20,7 @@ services:
 
   pgadmin:
     image: dpage/pgadmin4
-    container_name: db-management
+    container_name: protocol_analyzer_pgadmin4
     restart: unless-stopped
     environment:
       PGADMIN_DEFAULT_EMAIL: admin@analyzer.com
